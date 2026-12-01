@@ -56,3 +56,7 @@ Measured idle on Railway: about 2 GB of RAM for the whole stack. Postiz uses abo
 Railway is a singular platform to deploy your infrastructure stack. Railway will host your infrastructure so you don't have to deal with configuration, while allowing you to vertically and horizontally scale it.
 
 By deploying Postiz on Railway, you are one step closer to supporting a complete full-stack application with minimal burden. Host your servers, databases, AI agents, and more on Railway.
+
+## Media deletion
+
+`DELETE /media/:id` removes the stored file (and its thumbnail when it is our own upload that nothing else uses) before soft-deleting the record. The change lives in `postiz-patch/` and is applied to the Postiz sources in the image at build time; the build runs its specs and fails on a Postiz bump until the patch is rebased.

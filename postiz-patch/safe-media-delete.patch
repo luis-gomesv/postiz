@@ -1,0 +1,256 @@
+diff --git a/libraries/nestjs-libraries/src/database/prisma/media/media.repository.ts b/libraries/nestjs-libraries/src/database/prisma/media/media.repository.ts
+index 4859a06..18fc3f9 100644
+--- a/libraries/nestjs-libraries/src/database/prisma/media/media.repository.ts
++++ b/libraries/nestjs-libraries/src/database/prisma/media/media.repository.ts
+@@ -84,6 +84,36 @@ export class MediaRepository {
+     });
+   }
+
++  // Org-scoped lookup that also sees soft-deleted rows, so a retried delete
++  // can still finish removing the stored file
++  getOwnedMedia(org: string, id: string) {
++    return this._media.model.media.findFirst({
++      where: {
++        id,
++        organizationId: org,
++      },
++      select: {
++        id: true,
++        path: true,
++        thumbnail: true,
++        deletedAt: true,
++      },
++    });
++  }
++
++  // Whether a live media row (of any organization) still points at this file,
++  // as its file or as its thumbnail; such a file must not be removed
++  async isFileReferenced(path: string, exceptId: string) {
++    const count = await this._media.model.media.count({
++      where: {
++        id: { not: exceptId },
++        deletedAt: null,
++        OR: [{ path }, { thumbnail: path }],
++      },
++    });
++    return count > 0;
++  }
++
+   deleteMedia(org: string, id: string) {
+     return this._media.model.media.update({
+       where: {
+diff --git a/libraries/nestjs-libraries/src/database/prisma/media/media.service.ts b/libraries/nestjs-libraries/src/database/prisma/media/media.service.ts
+index a778e92..32d168c 100644
+--- a/libraries/nestjs-libraries/src/database/prisma/media/media.service.ts
++++ b/libraries/nestjs-libraries/src/database/prisma/media/media.service.ts
+@@ -1,4 +1,10 @@
+-import { BadRequestException, HttpException, Injectable } from '@nestjs/common';
++import {
++  BadRequestException,
++  HttpException,
++  Injectable,
++  InternalServerErrorException,
++  NotFoundException,
++} from '@nestjs/common';
+ import { MediaRepository } from '@gitroom/nestjs-libraries/database/prisma/media/media.repository';
+ import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
+ import { generationError } from '@gitroom/nestjs-libraries/openai/generation.error';
+@@ -8,6 +14,7 @@ import { SaveMediaInformationDto } from '@gitroom/nestjs-libraries/dtos/media/sa
+ import { VideoManager } from '@gitroom/nestjs-libraries/videos/video.manager';
+ import { VideoDto } from '@gitroom/nestjs-libraries/dtos/videos/video.dto';
+ import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
++import { UnsafeFilePathError } from '@gitroom/nestjs-libraries/upload/upload.interface';
+ import {
+   AuthorizationActions,
+   Sections,
+@@ -94,8 +101,51 @@ export class MediaService {
+     private _temporalService: TemporalService
+   ) {}
+
++  // Deletes a media of the organization: its stored file and thumbnail first,
++  // then the soft delete of the record. The order makes a retry always safe:
++  // a storage failure leaves the record in place (nothing is orphaned, the
++  // user sees the error and tries again), and a file that is already gone is
++  // not an error. A media from another organization is a 404, never touched.
+   async deleteMedia(org: string, id: string) {
+-    return this._mediaRepository.deleteMedia(org, id);
++    const media = await this._mediaRepository.getOwnedMedia(org, id);
++    if (!media) {
++      throw new NotFoundException('Media not found');
++    }
++
++    // the thumbnail can be a separate upload, or the file of another library
++    // media, or any external URL: it is only removed when it is ours and
++    // nothing else uses it
++    const files = [media.path, media.thumbnail].filter(
++      (file, index, all) => !!file && all.indexOf(file) === index
++    );
++    const failed: string[] = [];
++    for (const file of files) {
++      try {
++        if (await this._mediaRepository.isFileReferenced(file, media.id)) {
++          continue;
++        }
++        await this.storage.removeFile(file);
++      } catch (err) {
++        if (err instanceof UnsafeFilePathError) {
++          // not stored by this app (external URL, other host): not ours to delete
++          console.warn(`Media ${media.id}: leaving ${file}, not in our storage`);
++          continue;
++        }
++        console.error(`Media ${media.id}: could not remove ${file}:`, err);
++        failed.push(file);
++      }
++    }
++
++    if (failed.length) {
++      throw new InternalServerErrorException(
++        'Could not remove the media file from storage, please try again'
++      );
++    }
++
++    // an already deleted record keeps its original deletion time
++    return media.deletedAt
++      ? media
++      : this._mediaRepository.deleteMedia(org, id);
+   }
+
+   getMediaById(id: string) {
+diff --git a/libraries/nestjs-libraries/src/upload/cloudflare.storage.ts b/libraries/nestjs-libraries/src/upload/cloudflare.storage.ts
+index 1aa271c..1a55a13 100644
+--- a/libraries/nestjs-libraries/src/upload/cloudflare.storage.ts
++++ b/libraries/nestjs-libraries/src/upload/cloudflare.storage.ts
+@@ -12,7 +12,11 @@ import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+ import mime from 'mime-types';
+ // @ts-ignore
+ import { getExtension } from 'mime';
+-import { IUploadProvider, UploadedStream } from './upload.interface';
++import {
++  IUploadProvider,
++  UnsafeFilePathError,
++  UploadedStream,
++} from './upload.interface';
+ import axios from 'axios';
+ import { isSafePublicHttpsUrl } from '@gitroom/nestjs-libraries/dtos/webhooks/webhook.url.validator';
+ import { ssrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+@@ -243,17 +247,27 @@ class CloudflareStorage implements IUploadProvider {
+     );
+   }
+
+-  // Accepts either the public URL or the bare key
++  // Accepts either the public URL of this bucket or the bare key. A URL on
++  // any other host is refused, otherwise its last segment would delete an
++  // unrelated object. S3 deletes are already idempotent for a missing key
+   async removeFile(filePath: string): Promise<void> {
+-    const fileName = filePath.split('/').pop();
+-    if (!fileName) {
+-      return;
++    let key = filePath;
++    if (/^https?:\/\//i.test(filePath)) {
++      const prefix = `${this._uploadUrl.replace(/\/+$/, '')}/`;
++      if (!filePath.startsWith(prefix)) {
++        throw new UnsafeFilePathError();
++      }
++      key = filePath.slice(prefix.length).split(/[?#]/)[0];
++    }
++    // uploads are flat keys, anything else was not written by this app
++    if (!key || /[\\/]/.test(key) || key === '.' || key === '..') {
++      throw new UnsafeFilePathError();
+     }
+
+     await this._client.send(
+       new DeleteObjectCommand({
+         Bucket: this._bucketName,
+-        Key: fileName,
++        Key: key,
+       })
+     );
+   }
+diff --git a/libraries/nestjs-libraries/src/upload/local.storage.ts b/libraries/nestjs-libraries/src/upload/local.storage.ts
+index 24a6e29..76dffd2 100644
+--- a/libraries/nestjs-libraries/src/upload/local.storage.ts
++++ b/libraries/nestjs-libraries/src/upload/local.storage.ts
+@@ -1,4 +1,8 @@
+-import { IUploadProvider, UploadedStream } from './upload.interface';
++import {
++  IUploadProvider,
++  UnsafeFilePathError,
++  UploadedStream,
++} from './upload.interface';
+ import { createWriteStream, mkdirSync, unlink, writeFileSync } from 'fs';
+ import { resolve, sep } from 'path';
+ import { Readable } from 'stream';
+@@ -139,23 +143,31 @@ export class LocalStorage implements IUploadProvider {
+   }
+
+   // Accepts either the public URL or the filesystem path. Callers can pass a
+-  // stored media name or path, so only a file inside the upload directory is
+-  // ever deleted: resolve() collapses any `..` segments before the comparison
++  // stored media name, path or user-supplied URL, so only a file inside the
++  // upload directory is ever deleted: a URL must be on this app's own
++  // /uploads and resolve() collapses any `..` segments before the comparison.
++  // A file that is already gone is not an error
+   async removeFile(filePath: string): Promise<void> {
+-    const publicPrefix = process.env.FRONTEND_URL + '/uploads';
++    const publicPrefix = process.env.FRONTEND_URL + '/uploads/';
+     const base = resolve(String(this.uploadDirectory));
+-    const localPath = resolve(
+-      filePath.startsWith(publicPrefix)
+-        ? this.uploadDirectory + filePath.slice(publicPrefix.length)
+-        : filePath
+-    );
++    let target = filePath;
++    if (/^https?:\/\//i.test(filePath)) {
++      if (!filePath.startsWith(publicPrefix)) {
++        throw new UnsafeFilePathError();
++      }
++      // a query string or fragment is not part of the file name
++      target =
++        this.uploadDirectory +
++        '/' +
++        filePath.slice(publicPrefix.length).split(/[?#]/)[0];
++    }
++    const localPath = resolve(target);
+     if (!localPath.startsWith(base + sep)) {
+-      throw new Error('Unsafe file path');
++      throw new UnsafeFilePathError();
+     }
+-    // Logic to remove the file from the filesystem goes here
+     return new Promise((resolve, reject) => {
+       unlink(localPath, (err) => {
+-        if (err) {
++        if (err && err.code !== 'ENOENT') {
+           reject(err);
+         } else {
+           resolve();
+diff --git a/libraries/nestjs-libraries/src/upload/upload.interface.ts b/libraries/nestjs-libraries/src/upload/upload.interface.ts
+index f1218b7..171d593 100644
+--- a/libraries/nestjs-libraries/src/upload/upload.interface.ts
++++ b/libraries/nestjs-libraries/src/upload/upload.interface.ts
+@@ -1,5 +1,16 @@
+ import { Readable } from 'stream';
+
++// Thrown by removeFile when the given path or URL does not point at an object
++// this storage owns (another host, outside the upload directory or bucket).
++// Callers that delete on behalf of a user treat it as "nothing of ours to
++// remove" instead of a storage failure
++export class UnsafeFilePathError extends Error {
++  constructor(message = 'Unsafe file path') {
++    super(message);
++    this.name = 'UnsafeFilePathError';
++  }
++}
++
+ export interface UploadedStream {
+   filename: string;
+   originalname: string;
+@@ -18,6 +29,9 @@ export interface IUploadProvider {
+     mimetype: string,
+     ext: string
+   ): Promise<UploadedStream>;
++  // Idempotent: an object that is already gone resolves. Throws
++  // UnsafeFilePathError for a path outside this storage, any other error is a
++  // real storage failure
+   removeFile(filePath: string): Promise<void>;
+   // Presigned URLs handed to the media processor, which has no storage
+   // credentials; only cloud storage can mint them
